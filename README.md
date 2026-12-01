@@ -7,7 +7,7 @@ Ruby の標準ライブラリだけで動く **単一ファイル** (`docker_jan
 
 - 一定日数使われていない **Docker イメージ** を削除する(デフォルト 30 日)
 - 一定日数使われていない **Docker ボリューム** を削除する(デフォルト 30 日)
-- 名前が `*_tmp` のボリュームは通常は保護し、`--purge-tmp-volumes` を指定したときだけ削除する
+- `--purge-tmp-volumes` を指定すると、名前が `*_tmp` のボリュームを最終使用日に関係なく削除する(指定しなければ、他のボリュームと同じく日数で判定する)
 - `docker builder prune` と `docker system prune` を実行する(`--skip-prune` で無効化)
 - `--dry-run` で、何も削除せずに削除予定だけをログ出力する
 - 削除の直前に、そのリソースがコンテナから使われていないことを再確認する
@@ -38,7 +38,7 @@ ruby docker_janitor.rb
 ruby docker_janitor.rb --days 14
 ruby docker_janitor.rb --image-days 14 --volume-days 60
 
-# *_tmp ボリュームも(使用中でなければ)強制削除する
+# *_tmp ボリュームを、最終使用日に関係なく削除する(コンテナが使用中のものは除く)
 ruby docker_janitor.rb --purge-tmp-volumes
 
 # prune を実行しない
@@ -52,7 +52,7 @@ ruby docker_janitor.rb --skip-prune
 | `--days N` | イメージ・ボリューム共通の未使用日数(デフォルト 30) |
 | `--image-days N` | イメージの未使用日数(`--days` より優先) |
 | `--volume-days N` | ボリュームの未使用日数(`--days` より優先) |
-| `--purge-tmp-volumes` | `*_tmp` ボリュームを日数に関係なく削除する(使用中は削除しない) |
+| `--purge-tmp-volumes` | `*_tmp` ボリュームを、最終使用日に関係なく削除する(コンテナが使用中のものは除く) |
 | `-n`, `--dry-run` | 何も削除せず、削除予定だけをログ出力する(状態ファイルも保存しない) |
 | `--skip-prune` | `docker builder prune` / `docker system prune` を実行しない |
 | `--observe-only` | 使用状況の記録だけを行い、削除はしない(短い間隔の cron 向け) |

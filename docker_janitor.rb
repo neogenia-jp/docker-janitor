@@ -5,7 +5,8 @@
 #
 # 機能:
 #   * 一定日数使われていない Docker イメージ / ボリュームを削除する
-#   * *_tmp ボリュームは通常は保護し、--purge-tmp-volumes 指定時のみ削除する
+#   * --purge-tmp-volumes 指定時は、*_tmp ボリュームを最終使用日に関係なく削除する
+#     (未指定時は、他のボリュームと同じく日数で判定する)
 #   * docker builder prune / docker system prune を実行する(--skip-prune で無効化)
 #   * --dry-run で何も削除せず、削除予定だけをログ出力する
 #
@@ -167,7 +168,7 @@ module DockerJanitor
         o.on('--days N', Integer, "イメージ/ボリューム共通の未使用日数 (default: #{DEFAULT_DAYS})") { |v| days[:common] = v }
         o.on('--image-days N', Integer, 'イメージの未使用日数 (--days より優先)') { |v| days[:image] = v }
         o.on('--volume-days N', Integer, 'ボリュームの未使用日数 (--days より優先)') { |v| days[:volume] = v }
-        o.on('--purge-tmp-volumes', '*_tmp ボリュームを(使用中でなければ)日数に関係なく削除する') { options[:purge_tmp_volumes] = true }
+        o.on('--purge-tmp-volumes', '*_tmp ボリュームを、最終使用日に関係なく削除する (コンテナが使用中のものは除く)') { options[:purge_tmp_volumes] = true }
         o.separator ''
         o.separator '動作モード:'
         o.on('-n', '--dry-run', '何も削除せず、削除予定だけをログ出力する') { options[:dry_run] = true }
@@ -651,8 +652,8 @@ module DockerJanitor
     end
 
     def decide(volume)
-      if volume.tmp?
-        return Decision.new(@purge_tmp, @purge_tmp ? '*_tmp ボリュームの削除が指定されています' : '*_tmp ボリュームは保護対象')
+      if @purge_tmp && volume.tmp?
+        return Decision.new(true, '*_tmp ボリュームの強制削除が指定されています (--purge-tmp-volumes)')
       end
 
       evidence = { 'created_at' => volume.created_at, 'dir_mtime' => safe_mtime(volume.mountpoint) }
