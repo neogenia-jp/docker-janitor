@@ -11,20 +11,19 @@
 #   * --dry-run で何も削除せず、削除予定だけをログ出力する
 #
 # 「最後に使用された日時」について:
-#   Docker 自体は最終使用日時を記録していないため、本スクリプトは状態ファイル
-#   (JSON) に「コンテナ(停止中含む)から参照されているのを観測した時刻」を記録し、
-#   以下の中で最も新しい時刻を最終使用日時とみなす。
-#     - 観測した最終使用時刻(状態ファイル)
+#   Docker 自体は最終使用日時を記録していないため、取得できる時刻のうち最も新しいものを
+#   最終使用日時とみなす。状態ファイルなどは使わない (簡易的な判定)。
 #     - イメージ: Metadata.LastTagTime (pull / build / tag した時刻)
-#     - ボリューム: CreatedAt, マウントポイント直下ディレクトリの mtime
-#     - 上記がどれも無い場合: 本スクリプトが初めて見た時刻
-#   テスト用コンテナは短時間で消えることが多いので、--observe-only を
-#   数分おきに cron 実行して観測精度を上げることを推奨する。
+#     - ボリューム: CreatedAt と、マウントポイント直下ディレクトリの mtime
+#                   (/var/lib/docker を読める root で実行したときだけ mtime が使える)
+#   判定材料が無いイメージ/ボリュームは削除せずに保持する。
+#   実行時に動いていないコンテナのものは「使われていない」とみなされるため、毎日使う
+#   ボリュームでも、日数を過ぎれば一度は削除される (次回のテストで作り直される)。
+#   ただし、削除の直前に使用中かどうかを再確認するので、実行中のものは消えない。
 #
-# cron 例 (root もしくは docker グループのユーザで実行):
-#   */10 * * * * ruby /opt/docker_janitor.rb --observe-only            >> /var/log/docker_janitor.log 2>&1
-#   30 3 * * *   ruby /opt/docker_janitor.rb                           >> /var/log/docker_janitor.log 2>&1
-#   0 4 1 * *    ruby /opt/docker_janitor.rb --purge-tmp-volumes        >> /var/log/docker_janitor.log 2>&1
+# cron 例 (/etc/cron.d/docker-janitor。install.rb で生成できる):
+#   30 3 * * * root sleep $(shuf -i 0-1800 -n 1) && ruby /opt/docker_janitor.rb --no-timestamp 2>&1 | logger -t docker-janitor
+#   0 2 1 * *  root sleep $(shuf -i 0-1800 -n 1) && ruby /opt/docker_janitor.rb --purge-tmp-volumes --no-timestamp 2>&1 | logger -t docker-janitor
 #
 # 初回は必ず --dry-run で削除対象を確認すること。
 #
@@ -50,7 +49,7 @@ module DockerJanitor
   # ------------------------------------------------------------------
   Config = Struct.new(
     :image_days, :volume_days, :purge_tmp_volumes, :skip_prune,
-    :dry_run, :observe_only, :verbose, :state_file,
+    :dry_run, :verbose, :timestamp, :lock_file,
     keyword_init: true
   )
 
@@ -58,10 +57,11 @@ module DockerJanitor
   # ログ出力 (標準出力)
   # ------------------------------------------------------------------
   class Log
-    def initialize(io: $stdout, dry_run: false, verbose: false, clock: -> { Time.now })
+    def initialize(io: $stdout, dry_run: false, verbose: false, timestamp: true, clock: -> { Time.now })
       @io = io
       @dry_run = dry_run
       @verbose = verbose
+      @timestamp = timestamp
       @clock = clock
       @io.sync = true if @io.respond_to?(:sync=)
     end
@@ -86,7 +86,8 @@ module DockerJanitor
 
     def write(level, message)
       tag = @dry_run ? '[DRY-RUN] ' : ''
-      @io.puts("#{@clock.call.strftime('%Y-%m-%d %H:%M:%S')} [#{level}] #{tag}#{message}")
+      time = @timestamp ? "#{@clock.call.strftime('%Y-%m-%d %H:%M:%S')} " : ''
+      @io.puts("#{time}[#{level}] #{tag}#{message}")
     end
   end
 
@@ -127,14 +128,14 @@ module DockerJanitor
     class HelpRequested < StandardError; end
     class UsageError < StandardError; end
 
-    def initialize(argv, default_state_file:)
+    def initialize(argv, default_lock_file:)
       @argv = argv.dup
-      @default_state_file = default_state_file
+      @default_lock_file = default_lock_file
     end
 
     def parse
       options = { purge_tmp_volumes: false, skip_prune: false, dry_run: false,
-                  observe_only: false, verbose: false, state_file: @default_state_file }
+                  verbose: false, timestamp: true, lock_file: @default_lock_file }
       days = { common: nil, image: nil, volume: nil }
 
       build_option_parser(options, days).parse!(@argv)
@@ -173,8 +174,8 @@ module DockerJanitor
         o.separator '動作モード:'
         o.on('-n', '--dry-run', '何も削除せず、削除予定だけをログ出力する') { options[:dry_run] = true }
         o.on('--skip-prune', 'docker builder prune / docker system prune を実行しない') { options[:skip_prune] = true }
-        o.on('--observe-only', '使用状況の記録だけを行い、削除はしない (短間隔の cron 向け)') { options[:observe_only] = true }
-        o.on('--state-file PATH', "状態ファイルのパス (default: #{@default_state_file})") { |v| options[:state_file] = v }
+        o.on('--lock-file PATH', "多重起動防止のロックファイル (default: #{@default_lock_file})") { |v| options[:lock_file] = v }
+        o.on('--no-timestamp', 'ログ行の先頭の時刻を出力しない (syslog など、時刻が付く出力先向け)') { options[:timestamp] = false }
         o.on('-v', '--verbose', '保持するリソースの判定など詳細をログ出力する') { options[:verbose] = true }
         o.on('-h', '--help', 'このヘルプを表示する') { raise HelpRequested, o.to_s }
       end
@@ -373,127 +374,19 @@ module DockerJanitor
   end
 
   # ------------------------------------------------------------------
-  # 状態ファイル (最終使用の観測記録)
+  # 最終使用日時の推定
   # ------------------------------------------------------------------
-  class StateStore
-    VERSION = 1
-
-    def initialize(path:, log:)
-      @path = path
-      @log = log
-      @data = empty_data
-    end
-
-    def load
-      return unless File.exist?(@path)
-
-      parsed = JSON.parse(File.read(@path))
-      @data = parsed if parsed.is_a?(Hash) && parsed['version'] == VERSION
-      @log.debug("状態ファイルを読み込みました: #{@path}")
-    rescue JSON::ParserError, SystemCallError => e
-      @log.warn("状態ファイルを読めないため空から開始します (#{@path}): #{e.message}")
-      @data = empty_data
-    end
-
-    def save
-      FileUtils.mkdir_p(File.dirname(@path))
-      tmp = "#{@path}.#{Process.pid}.tmp"
-      File.write(tmp, JSON.generate(@data))
-      File.rename(tmp, @path)
-      @log.debug("状態ファイルを保存しました: #{@path}")
-    end
-
-    def record_seen(kind, key, time)
-      entry(kind, key, time)
-    end
-
-    def touch_in_use(kind, key, time)
-      entry(kind, key, time)['last_in_use'] = time.iso8601
-    end
-
-    def first_seen(kind, key)
-      TimeParser.parse(@data[kind.to_s].dig(key, 'first_seen'))
-    end
-
-    def last_in_use(kind, key)
-      TimeParser.parse(@data[kind.to_s].dig(key, 'last_in_use'))
-    end
-
-    def forget(kind, key)
-      @data[kind.to_s].delete(key)
-    end
-
-    def retain_only(kind, keys)
-      keep = keys.to_set
-      @data[kind.to_s].delete_if { |k, _| !keep.include?(k) }
-    end
-
-    private
-
-    def entry(kind, key, time)
-      @data[kind.to_s][key] ||= { 'first_seen' => time.iso8601 }
-    end
-
-    def empty_data
-      { 'version' => VERSION, 'image' => {}, 'volume' => {} }
-    end
-  end
-
-  # ------------------------------------------------------------------
-  # 使用状況の観測と、最終使用日時の推定
-  # ------------------------------------------------------------------
-  class UsageObserver
-    def initialize(state:, query:, clock:, log:)
-      @state = state
-      @query = query
-      @clock = clock
-      @log = log
-    end
-
-    # コンテナから参照されているものの最終使用時刻を「今」に更新する
-    def observe_in_use
-      now = @clock.call
-      usage = @query.container_usage
-      usage.image_ids.each { |id| @state.touch_in_use(:image, id, now) }
-      usage.volume_names.each { |name| @state.touch_in_use(:volume, name, now) }
-      @log.info("使用中を観測: image #{usage.image_ids.size} 件, volume #{usage.volume_names.size} 件")
-    end
-
-    # 存在するリソースを「初めて見た時刻」付きで登録し、消えたものを状態から外す
-    def register(inventory)
-      now = @clock.call
-      inventory.images.each { |i| @state.record_seen(:image, i.id, now) }
-      inventory.volumes.each { |v| @state.record_seen(:volume, v.name, now) }
-      @state.retain_only(:image, inventory.images.map(&:id))
-      @state.retain_only(:volume, inventory.volumes.map(&:name))
-    end
-  end
-
   LastUsed = Struct.new(:time, :source)
 
-  class LastUsedResolver
-    def initialize(state:, clock:)
-      @state = state
-      @clock = clock
-    end
+  # Docker は最終使用日時を記録しないため、取得できる時刻のうち最も新しいものを採用する
+  class LastUsedEstimator
+    # evidence: { '根拠の名前' => Time or nil }。判定材料が無ければ nil を返す
+    def estimate(evidence)
+      known = evidence.reject { |_, time| time.nil? }
+      return nil if known.empty?
 
-    # evidence: { 'ラベル' => Time or nil }
-    def resolve(kind, key, evidence = {})
-      candidates = evidence.dup
-      observed = @state.last_in_use(kind, key)
-      candidates['observed_in_use'] = observed if observed
-      candidates.delete_if { |_, t| t.nil? }
-
-      if candidates.empty?
-        return LastUsed.new(@state.first_seen(kind, key) || @clock.call, 'first_seen')
-      end
-
-      source, time = candidates.max_by { |_, t| t }
+      source, time = known.max_by { |_, t| t }
       LastUsed.new(time, source)
-    end
-
-    def forget(kind, key)
-      @state.forget(kind, key)
     end
   end
 
@@ -522,19 +415,19 @@ module DockerJanitor
   # リソース削除の共通手順 (Template Method)。
   #   判定 -> 使用中の再確認 -> 削除内容のログ -> 削除
   class ResourceCleaner
-    Decision = Struct.new(:delete, :reason) do
+    Decision = Struct.new(:delete, :reason, :undetermined) do
       def delete?
         delete
       end
     end
 
-    Stats = Struct.new(:examined, :deleted, :kept, :skipped_in_use, :failed)
+    Stats = Struct.new(:examined, :deleted, :kept, :skipped_in_use, :failed, :undetermined)
 
-    def initialize(resources:, query:, executor:, resolver:, policy:, log:)
+    def initialize(resources:, query:, executor:, estimator:, policy:, log:)
       @resources = resources
       @query = query
       @executor = executor
-      @resolver = resolver
+      @estimator = estimator
       @policy = policy
       @log = log
     end
@@ -545,10 +438,13 @@ module DockerJanitor
 
     def call
       @log.info("== #{label}: 開始 (#{@resources.size} 件を確認) ==")
-      stats = Stats.new(@resources.size, 0, 0, 0, 0)
+      stats = Stats.new(@resources.size, 0, 0, 0, 0, 0)
       @resources.each { |resource| process(resource, stats) }
       @log.info("== #{label}: 完了 (削除 #{stats.deleted}, 保持 #{stats.kept}, " \
                 "使用中のためスキップ #{stats.skipped_in_use}, 失敗 #{stats.failed}) ==")
+      if stats.undetermined.positive?
+        @log.warn("#{stats.undetermined} 件は最終使用日時を判定できないため保持しました (--verbose で一覧を表示)")
+      end
       TaskResult.new(label, stats.failed)
     end
 
@@ -558,6 +454,7 @@ module DockerJanitor
       decision = decide(resource)
       unless decision.delete?
         stats.kept += 1
+        stats.undetermined += 1 if decision.undetermined
         @log.debug("保持: #{resource.description} - #{decision.reason}")
         return
       end
@@ -571,7 +468,6 @@ module DockerJanitor
       @log.info("削除対象: #{resource.description} - #{decision.reason}")
       if remove(resource)
         stats.deleted += 1
-        forget(resource)
       else
         stats.failed += 1
         @log.error("削除に失敗: #{resource.description}")
@@ -582,6 +478,8 @@ module DockerJanitor
     end
 
     def expiry_decision(last_used)
+      return Decision.new(false, '最終使用日時を判定できないため保持', true) if last_used.nil?
+
       age = @policy.age_days(last_used.time)
       reason = "最終使用 #{last_used.time.strftime('%Y-%m-%d')} (#{age}日前, 根拠: #{last_used.source})"
       if @policy.expired?(last_used.time)
@@ -606,10 +504,6 @@ module DockerJanitor
     def remove(_resource)
       raise NotImplementedError
     end
-
-    def forget(_resource)
-      raise NotImplementedError
-    end
   end
 
   class ImageCleaner < ResourceCleaner
@@ -620,8 +514,7 @@ module DockerJanitor
     end
 
     def decide(image)
-      last_used = @resolver.resolve(:image, image.id, 'last_tag_time' => image.last_tag_time)
-      expiry_decision(last_used)
+      expiry_decision(@estimator.estimate('last_tag_time' => image.last_tag_time))
     end
 
     # 削除直前に最新のコンテナ状況で再確認する
@@ -632,10 +525,6 @@ module DockerJanitor
     # docker 側でも使用中イメージの削除は拒否される (-f は使わない)
     def remove(image)
       image.removal_targets.map { |target| @executor.execute(['image', 'rm', target]).success }.all?
-    end
-
-    def forget(image)
-      @resolver.forget(:image, image.id)
     end
   end
 
@@ -657,7 +546,7 @@ module DockerJanitor
       end
 
       evidence = { 'created_at' => volume.created_at, 'dir_mtime' => safe_mtime(volume.mountpoint) }
-      expiry_decision(@resolver.resolve(:volume, volume.name, evidence))
+      expiry_decision(@estimator.estimate(evidence))
     end
 
     def in_use?(volume)
@@ -666,10 +555,6 @@ module DockerJanitor
 
     def remove(volume)
       @executor.execute(['volume', 'rm', volume.name]).success
-    end
-
-    def forget(volume)
-      @resolver.forget(:volume, volume.name)
     end
 
     # /var/lib/docker 配下は root 以外は読めないことがあるため、失敗しても無視する
@@ -784,8 +669,8 @@ module DockerJanitor
     end
 
     def run
-      config = CliParser.new(@argv, default_state_file: default_state_file).parse
-      log = Log.new(dry_run: config.dry_run, verbose: config.verbose)
+      config = CliParser.new(@argv, default_lock_file: default_lock_file).parse
+      log = Log.new(dry_run: config.dry_run, verbose: config.verbose, timestamp: config.timestamp)
       execute(config, log)
     rescue CliParser::HelpRequested => e
       puts e.message
@@ -798,7 +683,7 @@ module DockerJanitor
     private
 
     def execute(config, log)
-      ProcessLock.new("#{config.state_file}.lock").synchronize { return perform(config, log) }
+      ProcessLock.new(config.lock_file).synchronize { return perform(config, log) }
     rescue ProcessLock::AlreadyLocked => e
       log.warn("#{e.message} - 今回の実行をスキップします")
       0
@@ -809,44 +694,29 @@ module DockerJanitor
 
     def perform(config, log)
       clock = -> { Time.now }
-      runner = ShellRunner.new
-      query = DockerQuery.new(runner: runner)
-      state = StateStore.new(path: config.state_file, log: log)
-      observer = UsageObserver.new(state: state, query: query, clock: clock, log: log)
+      query = DockerQuery.new(runner: ShellRunner.new)
 
       log.info("開始 (image: #{config.image_days}日, volume: #{config.volume_days}日" \
-               "#{config.observe_only ? ', observe-only' : ''}#{config.dry_run ? ', dry-run' : ''})")
+               "#{config.purge_tmp_volumes ? ', *_tmp 強制削除' : ''}#{config.dry_run ? ', dry-run' : ''})")
       log.info("docker server #{query.ping!}")
-
-      state.load
-      observer.observe_in_use
-
-      if config.observe_only
-        state.save unless config.dry_run
-        return 0
-      end
 
       log.info('イメージとボリュームの一覧を取得しています...')
       inventory = query.load_inventory
       log.info("image #{inventory.images.size} 件, volume #{inventory.volumes.size} 件")
-      observer.register(inventory)
 
-      tasks = build_tasks(config, log, query, state, inventory, clock)
-      failures = run_tasks(tasks, log)
-
-      state.save unless config.dry_run
+      failures = run_tasks(build_tasks(config, log, query, inventory, clock), log)
       log.info(failures.zero? ? '正常終了' : "終了 (失敗 #{failures} 件)")
       failures.zero? ? 0 : 1
     end
 
-    def build_tasks(config, log, query, state, inventory, clock)
+    def build_tasks(config, log, query, inventory, clock)
       executor = config.dry_run ? DryRunExecutor.new(log: log) : CommandExecutor.new(runner: ShellRunner.new, log: log)
-      resolver = LastUsedResolver.new(state: state, clock: clock)
+      estimator = LastUsedEstimator.new
 
       tasks = [
-        ImageCleaner.new(resources: inventory.images, query: query, executor: executor, resolver: resolver,
+        ImageCleaner.new(resources: inventory.images, query: query, executor: executor, estimator: estimator,
                          policy: AgePolicy.new(days: config.image_days, clock: clock), log: log),
-        VolumeCleaner.new(resources: inventory.volumes, query: query, executor: executor, resolver: resolver,
+        VolumeCleaner.new(resources: inventory.volumes, query: query, executor: executor, estimator: estimator,
                           policy: AgePolicy.new(days: config.volume_days, clock: clock), log: log,
                           purge_tmp: config.purge_tmp_volumes)
       ]
@@ -868,13 +738,8 @@ module DockerJanitor
       end
     end
 
-    def default_state_file
-      home = begin
-        Dir.home
-      rescue ArgumentError
-        Dir.tmpdir
-      end
-      File.join(home, '.docker_janitor', 'state.json')
+    def default_lock_file
+      File.join(Dir.tmpdir, 'docker_janitor.lock')
     end
   end
 end
