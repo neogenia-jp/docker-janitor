@@ -76,12 +76,18 @@ Docker 自体は、イメージやボリュームの最終使用日時を記録�
 
 どの時刻を根拠にしたかは、削除ログに `根拠: last_tag_time` のように出力されます。
 
-### 取りこぼしについて
+### シンプルな運用(`--observe-only` なし)
 
-テスト用のコンテナは短時間で消えるため、1 日 1 回の実行だけでは「使われていた」ことを観測できない場合があります。
-`--observe-only` を数分おきに実行しておくと、観測の精度が上がります(下の cron 例を参照)。
-それでも取りこぼして消えたイメージやボリュームは、次回のテストで pull / 再作成されるだけで、データが失われるわけではありません。
-ただし、`*_mysql_data` のように **中身が重要なボリューム** がある場合は、日数を長めにするか、運用で保護してください。
+`--observe-only` を使わず、日次の実行だけで運用することもできます。その場合の挙動は次のとおりです。
+
+- テスト用のコンテナは短時間で消えるため、実行時に動いていないものは「使われていない」と判定されます。
+  そのため、**毎日使っているボリュームでも、作成(または最終更新)から `--days` 日が過ぎると削除されます**。
+- 削除されたキャッシュ用のボリューム(`vendor`、`node_modules`、`packs` など)は、次回のテストで空のボリュームとして作り直されます。
+  実質的に「約 `--days` 日ごとにキャッシュが作り直される」運用になります。
+- 削除の直前に使用中かどうかを再確認するので、**テスト実行中のボリュームやイメージは削除されません**。
+- 消えて困るデータが Node にない前提であれば、これで十分です。`*_mysql_data` のように、中身を残したいボリュームがある場合だけ、日数を長くするか `--observe-only` を併用してください。
+
+使用状況をより正確に観測したい場合は、`--observe-only` を数分おきに実行します(`*/10 * * * * root sleep $(shuf -i 0-120 -n 1) && ruby /opt/docker_janitor.rb --observe-only ...`)。
 
 ## cron での定期実行(ランダム秒数スリープ付き)
 
@@ -98,9 +104,6 @@ cron で起動した直後にランダムな秒数だけ `sleep` してから実
 ```cron
 # 実行ユーザ(root)を 6 番目のフィールドに書く cron.d 形式
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-
-# 10 分おきに使用状況を記録する(0〜120 秒のランダム待機)
-*/10 * * * * root sleep $(shuf -i 0-120 -n 1) && ruby /opt/docker_janitor.rb --observe-only --state-file /var/lib/docker-janitor/state.json >> /var/log/docker_janitor.log 2>&1
 
 # 毎日 03:30 に掃除する(0〜1800 秒のランダム待機)
 30 3 * * * root sleep $(shuf -i 0-1800 -n 1) && ruby /opt/docker_janitor.rb --state-file /var/lib/docker-janitor/state.json >> /var/log/docker_janitor.log 2>&1
