@@ -725,8 +725,13 @@ module DockerJanitor
       %w[builder prune --force]
     end
 
+    # docker system df の出力のうち、builder prune が対象とする Build Cache の行だけを表示する
     def preview_lines
-      ['未使用のビルドキャッシュ (現在の使用状況は以下)'] + @query.disk_usage_summary.map { |l| "  #{l}" }
+      lines = @query.disk_usage_summary
+      cache = lines.find { |l| l.start_with?('Build Cache') }
+      return ['ビルドキャッシュ (情報を取得できませんでした)'] unless cache
+
+      ['未使用のビルドキャッシュ (docker system df より)', "  #{lines.first}", "  #{cache}"]
     end
   end
 
